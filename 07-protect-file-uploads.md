@@ -8,13 +8,15 @@ If attackers can upload files to your server, they can upload malicious code tha
 
 Kentico has multiple file upload mechanisms: media libraries, document attachments, BizForm file fields, and the ContentUploader component. These features allow content editors to upload images, PDFs, and other files through the admin interface. The uploaded files are stored on the server's file system and served to visitors.
 
-Two vulnerabilities make this dangerous:
+Three vulnerabilities make this dangerous:
 
 **CVE-2019-12102 (CVSS 9.1) -- Unauthenticated Media Library Access:** The media library management interface at `/CMSModules/MediaLibrary/FormControls/LiveSelectors/InsertImageOrMedia/Tabs_Media.aspx` is accessible without authentication when default permissions are in place. An attacker can browse, upload, and manage files through this interface. Kentico disputes this CVE, stating that administrators are responsible for configuring permissions -- but the default configuration leaves the endpoint wide open.
 
+**CVE-2018-19453 (CVSS 8.8) -- Unrestricted File Upload:** The media library MultiFileUploader handler at `/CMSModules/MediaLibrary/CMSPages/Authenticated/MultiFileUploader.ashx` does not validate file extensions on upload in versions prior to Kentico 11.0.45. An attacker who can reach this endpoint can upload `.aspx` web shells directly -- no ZIP trick or other bypass needed. When combined with CVE-2019-12102 (unauthenticated access), this creates an unauthenticated remote code execution chain. This CVE was exploited in the wild in April 2026 to deploy web shells and post-exploitation binaries on a Kentico 11 site.
+
 **CVE-2025-32370 (CVSS 9.8/7.2) -- ZIP Extension Bypass:** Kentico's ContentUploader enforces an allowlist of permitted file extensions. But when a `.zip` file is uploaded, the CMS automatically extracts its contents without checking the extensions of the files inside. An attacker can package a web shell (`.aspx`) inside a `.zip` file, upload it through an accessible upload endpoint, and Kentico will extract the web shell to a web-accessible directory.
 
-Even without these specific CVEs, any uploaded file with a server-executable extension (`.aspx`, `.ashx`, `.exe`) in a web-accessible directory is a potential code execution vector.
+These three CVEs each enable web shell placement through a different mechanism: CVE-2019-12102 provides unauthenticated _access_ to the upload interface, CVE-2018-19453 allows uploading _dangerous file types_ without validation, and CVE-2025-32370 provides a _ZIP bypass_ around extension checks. Even without these specific CVEs, any uploaded file with a server-executable extension (`.aspx`, `.ashx`, `.exe`) in a web-accessible directory is a potential code execution vector.
 
 ## Why It Matters to Your Business
 
@@ -22,12 +24,13 @@ A successful file upload attack gives the attacker the ability to run arbitrary 
 
 ## Who Is Affected
 
-| CVE | Kentico 8 | Kentico 9 | Kentico 10 | Kentico 11 | Kentico 12 |
-|-----|-----------|-----------|------------|------------|------------|
-| CVE-2019-12102 | Likely | Likely | Likely | Confirmed | Confirmed |
-| CVE-2025-32370 | Uncertain | Uncertain | Uncertain | Uncertain | Uncertain |
+| CVE            | Kentico 8 | Kentico 9 | Kentico 10 | Kentico 11 | Kentico 12 |
+| -------------- | --------- | --------- | ---------- | ---------- | ---------- |
+| CVE-2019-12102 | Likely    | Likely    | Likely     | Confirmed  | Confirmed  |
+| CVE-2018-19453 | Likely    | Likely    | Likely     | < 11.0.45  | Likely     |
+| CVE-2025-32370 | Uncertain | Uncertain | Uncertain  | Uncertain  | Uncertain  |
 
-CVE-2019-12102 affects all versions where default media library permissions are in place. CVE-2025-32370 was confirmed on Kentico 13 but the ContentUploader infrastructure exists in earlier versions.
+CVE-2019-12102 affects all versions where default media library permissions are in place. CVE-2018-19453 is confirmed patched at Kentico 11.0.45; the MultiFileUploader exists in all versions, so earlier majors are likely affected at unpatched hotfix levels. CVE-2025-32370 was confirmed on Kentico 13 but the ContentUploader infrastructure exists in earlier versions.
 
 ---
 
@@ -37,7 +40,7 @@ This is a defense-in-depth approach with four primary layers.
 
 ### Layer 1: Block Admin Upload Paths
 
-If you have implemented the admin path lockdown from [Chapter 2](02-lock-down-admin-paths.md), the `/CMSModules/` path is already IP-restricted. This prevents CVE-2019-12102 from being exploited remotely because the media library interface is not reachable.
+If you have implemented the admin path lockdown from [Chapter 2](02-lock-down-admin-paths.md), the `/CMSModules/` path is already IP-restricted. This prevents CVE-2019-12102 and CVE-2018-19453 from being exploited remotely because neither the media library interface nor the MultiFileUploader handler is reachable.
 
 Verify this is in place before relying on the other layers.
 
@@ -63,10 +66,11 @@ Create a `web.config` with this content in each directory where uploads are stor
 
 Apply this to:
 
-| Directory | Purpose |
-|-----------|---------|
-| `/<SiteName>/` | Site uploads: media library (`media/`), document attachments (`files/`), BizForm uploads (`BizFormFiles/`), and other site-scoped storage under this folder |
-| Any custom upload directory | Custom file storage (if outside `/<SiteName>/`) |
+| Directory                   | Purpose                                                                                                                                                                                 |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/<SiteName>/`              | Site uploads: media library (`media/`), document attachments (`files/`), BizForm uploads (`BizFormFiles/`), and other site-scoped storage under this folder                             |
+| `/App_Data/CMSTemp/`        | MultiFileUploader temp storage -- the upload handler writes files here before moving them to the media library; in the 2026 attack, web shells placed in this path were executed by IIS |
+| Any custom upload directory | Custom file storage (if outside `/<SiteName>/`)                                                                                                                                         |
 
 This strips all script handlers from the directory. Uploaded `.aspx` or `.ashx` files will be served as static text instead of being executed by the ASP.NET pipeline.
 
@@ -139,16 +143,16 @@ To verify script execution is disabled in media directories, you would need to p
 
 ## Effort Estimate
 
-| Task | Time | Cost at $150/hr |
-|------|------|-----------------|
-| Verify admin path blocking covers upload endpoints | 15 min | -- |
-| Create web.config files for upload directories | 30 min | $75 |
-| Restrict allowed file extensions in Kentico | 30 min | $75 |
-| Configure file system permissions | 30 min | $75 |
-| Configure media library permissions in Kentico | 30 min | $75 |
-| Verification | 15 min | -- |
-| **Total** | **2--3 hours** | **$300--450** |
+| Task                                               | Time           | Cost at $150/hr |
+| -------------------------------------------------- | -------------- | --------------- |
+| Verify admin path blocking covers upload endpoints | 15 min         | --              |
+| Create web.config files for upload directories     | 30 min         | $75             |
+| Restrict allowed file extensions in Kentico        | 30 min         | $75             |
+| Configure file system permissions                  | 30 min         | $75             |
+| Configure media library permissions in Kentico     | 30 min         | $75             |
+| Verification                                       | 15 min         | --              |
+| **Total**                                          | **2--3 hours** | **$300--450**   |
 
 ---
 
-*Previous: [Chapter 6 -- Enforce HTTPS and Security Headers](06-enforce-https-and-security-headers.md) | Next: [Chapter 8 -- Harden Forms and Inputs](08-harden-forms-and-inputs.md)*
+_Previous: [Chapter 6 -- Enforce HTTPS and Security Headers](06-enforce-https-and-security-headers.md) | Next: [Chapter 8 -- Harden Forms and Inputs](08-harden-forms-and-inputs.md)_
